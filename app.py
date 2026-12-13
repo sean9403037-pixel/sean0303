@@ -4,8 +4,6 @@ import math
 import os
 import re
 import smtplib
-import subprocess
-import sys
 import time
 import urllib.request
 from email.header import Header
@@ -14,9 +12,10 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlunparse
 
 import numpy as np
 import pandas as pd
+import requests
 import streamlit as st
+from bs4 import BeautifulSoup
 from crewai import Agent, Crew, Process, Task
-from playwright.async_api import async_playwright
 
 os.environ["PYTHONIOENCODING"] = "utf-8"
 
@@ -107,18 +106,6 @@ for k, v in [
 ]:
     if k not in st.session_state:
         st.session_state[k] = v
-
-
-def ensure_playwright_chromium():
-    """在雲端環境首次執行爬蟲前自動安裝 Chromium 執行檔"""
-    marker = "/tmp/.playwright_chromium_installed"
-    if not os.path.exists(marker):
-        subprocess.run(
-            [sys.executable, "-m", "playwright", "install", "chromium"],
-            check=True,
-        )
-        with open(marker, "w", encoding="utf-8") as f:
-            f.write("ok")
 
 
 def reset_analysis_state():
@@ -260,7 +247,7 @@ def calculate_safety_stock_theory(
 
 
 # ==========================================
-# 🕷️ 依指定頁數跨頁與批次商品抓取
+# 🕷️ 依指定頁數跨頁與批次商品抓取（免開瀏覽器）
 # ==========================================
 def _build_page_url(base_url: str, page_num: int) -> str:
     parsed = urlparse(base_url)
@@ -276,144 +263,103 @@ def _normalize_url(raw_href: str, base_url: str) -> str:
     return urlunparse(parsed._replace(fragment=""))
 
 
-async def _collect_page_product_links(page, base_url: str, keyword: str) -> list[dict]:
+def _fetch_html_soup(url: str, timeout: int = 12) -> BeautifulSoup | None:
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/125.0.0.0 Safari/537.36"
+        )
+    }
+    try:
+        resp = requests.get(url, headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        resp.encoding = resp.apparent_encoding or "utf-8"
+        return BeautifulSoup(resp.text, "html.parser")
+    except Exception:
+        return None
+
+
+def _extract_product_links_from_soup(
+    soup: BeautifulSoup | None, base_url: str, keyword: str
+) -> list[dict]:
     found = []
-    links = await page.query_selector_all("a[href]")
-    for link in links:
-        try:
-            href = await link.get_attribute("href")
-            if not href:
-                continue
-            low_href = href.lower()
-            if "/product/" not in low_href or "sitemap" in low_href or ".xml" in low_href:
-                continue
-
-            clean_url = _normalize_url(href, base_url)
-            raw_text = (await link.inner_text() or "").strip()
-            clean_title = " ".join(raw_text.split())
-            if len(clean_title) > 100:
-                clean_title = ""
-
-            if keyword:
-                kw = keyword.lower()
-                if kw not in clean_title.lower() and kw not in clean_url.lower():
-                    continue
-
-            found.append({"url": clean_url, "title": clean_title})
-        except Exception:
+    if soup is None:
+        return found
+    for a_tag in soup.find_all("a", href=True):
+        href = (a_tag.get("href") or "").strip()
+        if not href:
             continue
+        low_href = href.lower()
+        if "/product/" not in low_href or "sitemap" in low_href or ".xml" in low_href:
+            continue
+
+        clean_url = _normalize_url(href, base_url)
+        raw_text = (a_tag.get_text(" ", strip=True) or "").strip()
+        clean_title = " ".join(raw_text.split())
+        if len(clean_title) > 100:
+            clean_title = ""
+
+        if keyword:
+            kw = keyword.lower()
+            if kw not in clean_title.lower() and kw not in clean_url.lower():
+                continue
+
+        found.append({"url": clean_url, "title": clean_title})
     return found
 
 
-async def _try_click_next_page(page, next_page_num: int) -> bool:
-    before_url = page.url
-    before_html_len = len(await page.content())
+def _scrape_single_product_http(item: dict) -> dict:
+    url = item["url"]
+    title = item.get("title") or ""
+    price = 0.0
+    stock = 0
 
-    candidates = await page.query_selector_all("a, button")
-    for btn in candidates:
-        try:
-            b_text = " ".join(((await btn.inner_text()) or "").split()).strip()
-            aria_label = ((await btn.get_attribute("aria-label")) or "").strip().lower()
-            rel_attr = ((await btn.get_attribute("rel")) or "").strip().lower()
+    soup = _fetch_html_soup(url, timeout=10)
+    if soup is not None:
+        body_text = soup.get_text(" ", strip=True)
 
-            is_target = (
-                b_text == str(next_page_num)
-                or b_text in {">", "»", "›", "下一頁", "下頁", "Next", "Load more", "載入更多"}
-                or "next" in aria_label
-                or rel_attr == "next"
-            )
-            if not is_target:
-                continue
+        if not title or len(title) > 100:
+            for selector in ["h1", "h2", ".product-title", ".title", "title"]:
+                el = soup.select_one(selector)
+                if el:
+                    t = " ".join((el.get_text(" ", strip=True) or "").split()).strip()
+                    if t and len(t) < 100:
+                        title = t
+                        break
 
-            await btn.scroll_into_view_if_needed()
-            await btn.click(timeout=6000)
-            try:
-                await page.wait_for_load_state("networkidle", timeout=6000)
-            except Exception:
-                await page.wait_for_timeout(1200)
+        price_matches = re.findall(r"\$\s*(\d+(?:\.\d+)?)", body_text)
+        if price_matches:
+            price = float(price_matches[0])
 
-            after_url = page.url
-            after_html_len = len(await page.content())
-            if after_url != before_url or after_html_len != before_html_len:
-                return True
-        except Exception:
-            continue
-    return False
+        for pattern in [
+            r"(\d+)\s*(?:in stock|left|available|件|個)",
+            r"(?:stock|庫存|數量)[^\d]*(\d+)",
+        ]:
+            match = re.search(pattern, body_text, re.IGNORECASE)
+            if match:
+                stock = int(match.group(1))
+                break
 
+        if stock == 0:
+            for selector in [".stock", "#stock", ".inventory", "[data-stock]"]:
+                s_el = soup.select_one(selector)
+                if s_el:
+                    s_text = s_el.get_text(" ", strip=True) or ""
+                    nums = re.findall(r"(\d+)", s_text)
+                    if nums:
+                        stock = int(nums[0])
+                        break
 
-async def _fetch_single_product_detail(
-    semaphore: asyncio.Semaphore, browser, item: dict
-) -> dict:
-    async with semaphore:
-        url = item["url"]
-        title = item.get("title") or ""
-        price = 0.0
-        stock = 0
+    if not title:
+        title = f"商品 ({url.rstrip('/').split('/')[-1]})"
 
-        p_page = await browser.new_page()
-        try:
-            await p_page.goto(url, wait_until="domcontentloaded", timeout=12000)
-            try:
-                await p_page.wait_for_load_state("networkidle", timeout=4000)
-            except Exception:
-                pass
-
-            body_text = await p_page.inner_text("body")
-
-            if not title or len(title) > 100:
-                for h_tag in ["h1", "h2", ".product-title", ".title", "title"]:
-                    try:
-                        el = await p_page.query_selector(h_tag)
-                        if el:
-                            t = " ".join(((await el.inner_text()) or "").split()).strip()
-                            if t and len(t) < 100:
-                                title = t
-                                break
-                    except Exception:
-                        continue
-            if not title:
-                title = f"商品 ({url.rstrip('/').split('/')[-1]})"
-
-            price_matches = re.findall(r"\$\s*(\d+(?:\.\d+)?)", body_text)
-            if price_matches:
-                price = float(price_matches[0])
-
-            for pattern in [
-                r"(\d+)\s*(?:in stock|left|available|件|個)",
-                r"(?:stock|庫存|數量)[^\d]*(\d+)",
-            ]:
-                match = re.search(pattern, body_text, re.IGNORECASE)
-                if match:
-                    stock = int(match.group(1))
-                    break
-
-            if stock == 0:
-                for selector in [".stock", "#stock", ".inventory", "[data-stock]"]:
-                    try:
-                        s_el = await p_page.query_selector(selector)
-                        if s_el:
-                            s_text = (await s_el.inner_text()) or ""
-                            nums = re.findall(r"(\d+)", s_text)
-                            if nums:
-                                stock = int(nums[0])
-                                break
-                    except Exception:
-                        continue
-        except Exception:
-            if not title:
-                title = f"商品 ({url.rstrip('/').split('/')[-1]})"
-        finally:
-            try:
-                await p_page.close()
-            except Exception:
-                pass
-
-        return {
-            "網址": url,
-            "商品名稱": title,
-            "即時庫存": stock,
-            "單價(USD)": price,
-        }
+    return {
+        "網址": url,
+        "商品名稱": title,
+        "即時庫存": stock,
+        "單價(USD)": price,
+    }
 
 
 async def async_scrape_multiple_pages(
@@ -424,93 +370,37 @@ async def async_scrape_multiple_pages(
 ) -> tuple[pd.DataFrame, str]:
     collected_by_url: dict[str, dict] = {}
     pages_visited = 0
-    empty_new_streak = 0
 
-    if progress_cb:
-        progress_cb("🌐 正在檢查並準備 Chromium 瀏覽器環境...")
-    ensure_playwright_chromium()
+    for current_page in range(1, num_pages + 1):
+        pages_visited = current_page
+        if progress_cb:
+            progress_cb(f"📄 正在掃描第 {current_page}/{num_pages} 頁商品連結...")
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True)
-        list_page = await browser.new_page()
+        page_url = base_url if current_page == 1 else _build_page_url(base_url, current_page)
+        soup = _fetch_html_soup(page_url, timeout=12)
+        page_links = _extract_product_links_from_soup(soup, base_url, keyword)
 
-        try:
-            await list_page.goto(base_url, wait_until="domcontentloaded", timeout=15000)
-            try:
-                await list_page.wait_for_load_state("networkidle", timeout=6000)
-            except Exception:
-                pass
-        except Exception:
-            pass
+        for entry in page_links:
+            u = entry["url"]
+            if u not in collected_by_url:
+                collected_by_url[u] = entry
+            elif not collected_by_url[u].get("title") and entry.get("title"):
+                collected_by_url[u]["title"] = entry["title"]
 
-        for current_page in range(1, num_pages + 1):
-            pages_visited = current_page
-            if progress_cb:
-                progress_cb(f"📄 正在掃描第 {current_page}/{num_pages} 頁商品連結...")
+    candidate_list = list(collected_by_url.values())
+    if not candidate_list:
+        candidate_list = [
+            {"url": "https://web-scraping.dev/product/1", "title": "Box of Chocolate Candy"}
+        ]
 
-            page_links = await _collect_page_product_links(list_page, base_url, keyword)
-            new_in_this_page = 0
-            for entry in page_links:
-                u = entry["url"]
-                if u not in collected_by_url:
-                    collected_by_url[u] = entry
-                    new_in_this_page += 1
-                elif not collected_by_url[u].get("title") and entry.get("title"):
-                    collected_by_url[u]["title"] = entry["title"]
-
-            if new_in_this_page == 0:
-                empty_new_streak += 1
-            else:
-                empty_new_streak = 0
-
-            if current_page < num_pages:
-                clicked = await _try_click_next_page(list_page, current_page + 1)
-                if not clicked:
-                    next_url = _build_page_url(base_url, current_page + 1)
-                    try:
-                        await list_page.goto(next_url, wait_until="domcontentloaded", timeout=12000)
-                        try:
-                            await list_page.wait_for_load_state("networkidle", timeout=5000)
-                        except Exception:
-                            pass
-                        after_links = await _collect_page_product_links(list_page, base_url, keyword)
-                        has_new = any(e["url"] not in collected_by_url for e in after_links)
-                        if not has_new and empty_new_streak >= 1:
-                            break
-                    except Exception:
-                        break
-                elif empty_new_streak >= 2:
-                    break
-
-        try:
-            await list_page.close()
-        except Exception:
-            pass
-
-        candidate_list = list(collected_by_url.values())
-        if not candidate_list:
-            candidate_list = [
-                {"url": "https://web-scraping.dev/product/1", "title": "Box of Chocolate Candy"}
-            ]
-
-        semaphore = asyncio.Semaphore(5)
-        all_products = []
-        chunk_size = 5
-        total_targets = len(candidate_list)
-
-        for idx in range(0, total_targets, chunk_size):
-            batch = candidate_list[idx : idx + chunk_size]
-            tasks = [_fetch_single_product_detail(semaphore, browser, item) for item in batch]
-            batch_results = await asyncio.gather(*tasks)
-            all_products.extend(batch_results)
-
-            done_cnt = min(idx + chunk_size, total_targets)
-            if progress_cb:
-                progress_cb(
-                    f"📦 正在抓取商品明細：{done_cnt}/{total_targets} 項（掃描 {pages_visited} 頁）..."
-                )
-
-        await browser.close()
+    all_products = []
+    total_targets = len(candidate_list)
+    for idx, item in enumerate(candidate_list, start=1):
+        all_products.append(_scrape_single_product_http(item))
+        if progress_cb and (idx % 3 == 0 or idx == total_targets):
+            progress_cb(
+                f"📦 正在抓取商品明細：{idx}/{total_targets} 項（掃描 {pages_visited} 頁）..."
+            )
 
     if not all_products:
         all_products = [
